@@ -1,0 +1,21 @@
+# Lista de endereços IP ou domínios para verificar.
+ips = [
+  "8.8.8.8",        # Google DNS
+  "1.1.1.1",        # Cloudflare DNS
+  "github.com",
+  "192.168.88.1",   # Gateway local (pode variar)
+  "192.168.88.10",  # Um IP que provavelmente estará offline
+  "192.168.88.100", # Um IP que provavelmente estará offline
+  "192.168.88.11",  # Um IP que provavelmente estará offline
+  "192.168.88.8",   # Um IP que provavelmente estará offline
+]
+
+# Lista de portas para verificar se a opção --check-ports for usada.
+# Esta lista só é usada se a flag for ativada na execução.
+ports = [
+  80,   # HTTP
+  443,  # HTTPS
+  22,   # SSH
+  8080, # Proxy/Alternativo HTTP
+  3306, # MySQL
+]

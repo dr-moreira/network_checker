@@ -1,0 +1,53 @@
+# Network Checker - Arquivo de Configuração
+# Copie este arquivo para um dos seguintes locais:
+# - ./network_checker.toml (diretório atual)
+# - ~/.config/network_checker/config.toml
+# - /etc/network_checker/config.toml
+
+# Lista de servidores para monitorar
+[[servers]]
+name = "Gateway"
+host = "192.168.88.1"
+ports = []  # Não verifica portas, apenas ping
+
+[[servers]]
+name = "Proxmox"
+host = "192.168.88.10"
+ports = [22, 8006]  # SSH + Proxmox Web UI
+
+[[servers]]
+name = "NAS"
+host = "192.168.88.11"
+ports = [22, 445, 139, 2049]  # SSH + SMB (445,139) + NFS (2049)
+
+[[servers]]
+name = "Docker Host"
+host = "192.168.88.8"
+ports = [22, 80, 443, 9000]  # SSH + HTTP + HTTPS + Portainer
+
+[[servers]]
+name = "Home Assistant"
+host = "192.168.88.100"
+ports = [8123]  # Home Assistant Web UI
+
+# Configurações gerais
+[settings]
+# Timeout para verificação de portas em milissegundos (padrão: 2000)
+port_timeout_ms = 2000
+
+# Intervalo entre verificações em modo daemon, em segundos (padrão: 60)
+check_interval_secs = 60
+
+# Configurações de notificações
+[settings.notifications]
+# Ativa notificações desktop (Linux via libnotify)
+desktop = true
+
+# Webhook para enviar notificações (ex: Home Assistant)
+[settings.notifications.webhook]
+url = "http://192.168.88.100:8123/api/webhook/network_checker"
+
+# Arquivo de log para registrar mudanças de estado
+[settings.notifications.log]
+path = "/var/log/network_checker.log"
+# ou use path no home: "~/network_checker.log"

@@ -1,42 +1,101 @@
+use std::collections::HashMap;
 use std::fs;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::Duration;
 use clap::Parser;
 use rayon::prelude::*;
-use serde::Deserialize;
-use serde_derive::Deserialize;
+use serde::{Deserialize, Serialize};
+use chrono::Local;
+
 /// Define a estrutura para os argumentos da linha de comando
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// Caminho para o arquivo TOML de configuração
+    /// Caminho para o arquivo TOML de configuração (opcional, usa locais padrão se não fornecido)
     #[arg(short, long)]
-    file: String,
+    file: Option<String>,
 
-    /// Ativa a verificação de portas (opcional)
+    /// Executa em modo daemon, verificando continuamente
     #[arg(short, long)]
-    check_ports: bool,
+    daemon: bool,
 }
 
 /// Define a estrutura que corresponde ao conteúdo do arquivo TOML
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 struct Config {
-    ips: Vec<String>,
-    ports: Option<Vec<u16>>,
+    servers: Vec<Server>,
+    #[serde(default)]
+    settings: Settings,
 }
 
-/// Representa o resultado da verificação para um único IP
-struct IpStatus {
-    ip: String,
+#[derive(Deserialize, Debug, Clone)]
+struct Server {
+    name: String,
+    host: String,
+    #[serde(default)]
+    ports: Vec<u16>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+struct Settings {
+    #[serde(default = "default_port_timeout")]
+    port_timeout_ms: u64,
+    #[serde(default = "default_check_interval")]
+    check_interval_secs: u64,
+    #[serde(default)]
+    notifications: NotificationSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            port_timeout_ms: default_port_timeout(),
+            check_interval_secs: default_check_interval(),
+            notifications: NotificationSettings::default(),
+        }
+    }
+}
+
+fn default_port_timeout() -> u64 { 2000 }
+fn default_check_interval() -> u64 { 60 }
+
+#[derive(Deserialize, Debug, Clone, Default)]
+struct NotificationSettings {
+    #[serde(default)]
+    desktop: bool,
+    #[serde(default)]
+    webhook: Option<WebhookConfig>,
+    #[serde(default)]
+    log: Option<LogConfig>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+struct WebhookConfig {
+    url: String,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+struct LogConfig {
+    path: String,
+}
+
+/// Representa o resultado da verificação para um servidor
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+struct ServerStatus {
+    name: String,
+    host: String,
     is_online: bool,
-    open_ports: Option<Vec<u16>>,
+    open_ports: Vec<u16>,
+    timestamp: String,
 }
 
 /// Função para verificar se um host está online via ping.
 /// Utiliza o comando ping do sistema operacional para portabilidade.
 fn is_host_online(ip: &str) -> bool {
     // Determina o comando de ping com base no sistema operacional
+    // Timeout fixo de 1 segundo é suficiente para redes locais
     let command = if cfg!(target_os = "windows") {
         ("ping", vec!["-n", "1", "-w", "1000", ip])
     } else {
@@ -59,16 +118,202 @@ fn is_host_online(ip: &str) -> bool {
 }
 
 /// Função para verificar se uma porta específica está aberta em um IP.
-fn is_port_open(ip: &str, port: u16) -> bool {
+fn is_port_open(ip: &str, port: u16, timeout_ms: u64) -> bool {
     // Tenta resolver o endereço IP
     let Ok(mut addrs) = (ip, port).to_socket_addrs() else { return false; };
 
     // Pega o primeiro endereço resolvido
     if let Some(addr) = addrs.next() {
-        // Tenta conectar com um timeout de 2 segundos
-        TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok()
+        // Tenta conectar com o timeout configurado
+        TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok()
     } else {
         false
+    }
+}
+
+/// Busca o arquivo de configuração nos locais padrão
+fn find_config_file(custom_path: Option<String>) -> Result<String, String> {
+    // Se o usuário especificou um arquivo, tenta usar ele
+    if let Some(path) = custom_path {
+        if std::path::Path::new(&path).exists() {
+            return Ok(path);
+        }
+        return Err(format!("Arquivo especificado não encontrado: {}", path));
+    }
+
+    // Lista de locais padrão para procurar
+    let config_names = vec!["network_checker.toml", "config.toml"];
+
+    // 1. Diretório atual
+    for name in &config_names {
+        if std::path::Path::new(name).exists() {
+            return Ok(name.to_string());
+        }
+    }
+
+    // 2. ~/.config/network_checker/
+    if let Some(config_dir) = dirs::config_dir() {
+        let app_config_dir = config_dir.join("network_checker");
+        for name in &config_names {
+            let path = app_config_dir.join(name);
+            if path.exists() {
+                return Ok(path.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    // 3. /etc/network_checker/ (apenas Linux/Unix)
+    if cfg!(unix) {
+        for name in &config_names {
+            let path = format!("/etc/network_checker/{}", name);
+            if std::path::Path::new(&path).exists() {
+                return Ok(path);
+            }
+        }
+    }
+
+    Err("Nenhum arquivo de configuração encontrado. Procurados: ./network_checker.toml, ./config.toml, ~/.config/network_checker/config.toml, /etc/network_checker/config.toml".to_string())
+}
+
+/// Carrega o estado anterior dos servidores
+fn load_state() -> HashMap<String, ServerStatus> {
+    if let Some(cache_dir) = dirs::cache_dir() {
+        let state_file = cache_dir.join("network_checker").join("state.json");
+        if let Ok(content) = fs::read_to_string(&state_file) {
+            if let Ok(state) = serde_json::from_str(&content) {
+                return state;
+            }
+        }
+    }
+    HashMap::new()
+}
+
+/// Salva o estado atual dos servidores
+fn save_state(state: &HashMap<String, ServerStatus>) {
+    if let Some(cache_dir) = dirs::cache_dir() {
+        let state_dir = cache_dir.join("network_checker");
+        if let Err(e) = fs::create_dir_all(&state_dir) {
+            eprintln!("Erro ao criar diretório de cache: {}", e);
+            return;
+        }
+
+        let state_file = state_dir.join("state.json");
+        if let Ok(json) = serde_json::to_string_pretty(state) {
+            if let Err(e) = fs::write(&state_file, json) {
+                eprintln!("Erro ao salvar estado: {}", e);
+            }
+        }
+    }
+}
+
+/// Envia notificação desktop
+fn send_desktop_notification(server_name: &str, is_online: bool) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        use notify_rust::Notification;
+        let (summary, body) = if is_online {
+            ("Servidor Online", format!("{} está agora ONLINE", server_name))
+        } else {
+            ("Servidor Offline", format!("{} está agora OFFLINE", server_name))
+        };
+
+        if let Err(e) = Notification::new()
+            .summary(summary)
+            .body(&body)
+            .timeout(5000)
+            .show()
+        {
+            eprintln!("Erro ao enviar notificação desktop: {}", e);
+        }
+    }
+}
+
+/// Envia notificação via webhook
+fn send_webhook_notification(url: &str, status: &ServerStatus) {
+    use reqwest::blocking::Client;
+
+    let client = Client::new();
+    if let Err(e) = client.post(url)
+        .json(status)
+        .send()
+    {
+        eprintln!("Erro ao enviar webhook: {}", e);
+    }
+}
+
+/// Registra mudança em arquivo de log
+fn log_notification(log_path: &str, server_name: &str, is_online: bool) {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
+    let status_str = if is_online { "ONLINE" } else { "OFFLINE" };
+    let log_line = format!("[{}] {} está agora {}\n", timestamp, server_name, status_str);
+
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        if let Err(e) = file.write_all(log_line.as_bytes()) {
+            eprintln!("Erro ao escrever no log: {}", e);
+        }
+    } else {
+        eprintln!("Erro ao abrir arquivo de log: {}", log_path);
+    }
+}
+
+/// Verifica o status de um servidor
+fn check_server(server: &Server, settings: &Settings) -> ServerStatus {
+    let is_online = is_host_online(&server.host);
+    let mut open_ports = Vec::new();
+
+    if is_online && !server.ports.is_empty() {
+        open_ports = server.ports
+            .par_iter()
+            .filter(|&&port| is_port_open(&server.host, port, settings.port_timeout_ms))
+            .cloned()
+            .collect();
+    }
+
+    ServerStatus {
+        name: server.name.clone(),
+        host: server.host.clone(),
+        is_online,
+        open_ports,
+        timestamp: Local::now().to_rfc3339(),
+    }
+}
+
+/// Processa notificações quando há mudança de estado
+fn process_notifications(
+    new_status: &ServerStatus,
+    old_status: Option<&ServerStatus>,
+    settings: &NotificationSettings,
+) {
+    // Verifica se houve mudança de estado
+    let state_changed = match old_status {
+        Some(old) => old.is_online != new_status.is_online,
+        None => true, // Primeira execução
+    };
+
+    if !state_changed {
+        return;
+    }
+
+    // Desktop notification
+    if settings.desktop {
+        send_desktop_notification(&new_status.name, new_status.is_online);
+    }
+
+    // Webhook notification
+    if let Some(webhook) = &settings.webhook {
+        send_webhook_notification(&webhook.url, new_status);
+    }
+
+    // Log notification
+    if let Some(log) = &settings.log {
+        log_notification(&log.path, &new_status.name, new_status.is_online);
     }
 }
 
@@ -76,11 +321,23 @@ fn main() {
     // Parse os argumentos da linha de comando
     let args = Args::parse();
 
+    // Busca o arquivo de configuração
+    let config_path = match find_config_file(args.file) {
+        Ok(path) => {
+            println!("Usando arquivo de configuração: {}", path);
+            path
+        }
+        Err(e) => {
+            eprintln!("Erro: {}", e);
+            return;
+        }
+    };
+
     // Lê o arquivo de configuração
-    let toml_content = match fs::read_to_string(&args.file) {
+    let toml_content = match fs::read_to_string(&config_path) {
         Ok(content) => content,
         Err(e) => {
-            eprintln!("Erro ao ler o arquivo '{}': {}", args.file, e);
+            eprintln!("Erro ao ler o arquivo '{}': {}", config_path, e);
             return;
         }
     };
@@ -94,55 +351,87 @@ fn main() {
         }
     };
 
-    println!("Iniciando verificação de rede...");
-
-    // Processa os IPs em paralelo usando Rayon
-    let results: Vec<IpStatus> = config.ips.par_iter().map(|ip| {
-        println!("- Verificando IP: {}", ip);
-        let is_online = is_host_online(ip);
-        let mut open_ports = None;
-
-        // Se o host estiver online e a flag --check-ports for passada...
-        if is_online && args.check_ports {
-            if let Some(ports_to_check) = &config.ports {
-                // Verifica as portas em paralelo também
-                let ports: Vec<u16> = ports_to_check
-                    .par_iter()
-                    .filter(|&&port| is_port_open(ip, port))
-                    .cloned()
-                    .collect();
-                open_ports = Some(ports);
-            }
-        }
-
-        IpStatus {
-            ip: ip.clone(),
-            is_online,
-            open_ports,
-        }
-    }).collect();
-
-    println!("\n--- Resultados ---");
-
-    // Exibe os resultados
-    for status in results {
-        let online_status = if status.is_online {
-            "\x1B[32m[ONLINE]\x1B[0m" // Verde
-        } else {
-            "\x1B[31m[OFFLINE]\x1B[0m" // Vermelho
-        };
-
-        print!("IP: {:<15} | Status: {}", status.ip, online_status);
-
-        if let Some(ports) = status.open_ports {
-            if ports.is_empty() {
-                print!(" | Portas Abertas: Nenhuma das especificadas");
-            } else {
-                let port_list: String = ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
-                print!(" | \x1B[32mPortas Abertas: {}\x1B[0m", port_list);
-            }
-        }
-        println!(); // Nova linha para o próximo resultado
+    if config.servers.is_empty() {
+        eprintln!("Erro: Nenhum servidor configurado no arquivo");
+        return;
     }
+
+    // Modo daemon
+    if args.daemon {
+        println!("Iniciando em modo daemon...");
+        println!("Intervalo de verificação: {} segundos", config.settings.check_interval_secs);
+        println!("Pressione Ctrl+C para sair\n");
+
+        let mut state = load_state();
+
+        loop {
+            let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
+            println!("[{}] Verificando servidores...", timestamp);
+
+            let results: Vec<ServerStatus> = config.servers
+                .par_iter()
+                .map(|server| check_server(server, &config.settings))
+                .collect();
+
+            for new_status in results {
+                // Processa notificações se houve mudança
+                let old_status = state.get(&new_status.name);
+                process_notifications(&new_status, old_status, &config.settings.notifications);
+
+                // Exibe status
+                display_server_status(&new_status);
+
+                // Atualiza estado
+                state.insert(new_status.name.clone(), new_status);
+            }
+
+            // Salva estado
+            save_state(&state);
+
+            println!();
+            thread::sleep(Duration::from_secs(config.settings.check_interval_secs));
+        }
+    } else {
+        // Modo single-check (sem daemon)
+        println!("Iniciando verificação de rede...\n");
+
+        let results: Vec<ServerStatus> = config.servers
+            .par_iter()
+            .map(|server| {
+                println!("- Verificando: {}", server.name);
+                check_server(server, &config.settings)
+            })
+            .collect();
+
+        println!("\n--- Resultados ---");
+
+        for status in results {
+            display_server_status(&status);
+        }
+    }
+}
+
+/// Exibe o status de um servidor de forma formatada
+fn display_server_status(status: &ServerStatus) {
+    let online_status = if status.is_online {
+        "\x1B[32m[ONLINE]\x1B[0m" // Verde
+    } else {
+        "\x1B[31m[OFFLINE]\x1B[0m" // Vermelho
+    };
+
+    print!("{:<20} ({:<15}) | Status: {}", status.name, status.host, online_status);
+
+    if !status.open_ports.is_empty() {
+        let port_list: String = status.open_ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        print!(" | \x1B[32mPortas: {}\x1B[0m", port_list);
+    } else if status.is_online && !status.open_ports.is_empty() {
+        print!(" | Portas: Nenhuma aberta");
+    }
+
+    println!();
 }
 
